@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+*.egg-info/
+
+# Node
+frontend/node_modules/
+
+# OS
+.DS_Store
+
+# Large model weights / archives / caches — not suited for plain git
+model-001.safetensors
+model-002.safetensors
+*.zip
+mms-twi-finetuned/checkpoint-*/
+models/
+
+# Data assets (datasets, FAISS indices, audio, generated json/csv) — see data/README
+data/
+
+# Local env
+.env
