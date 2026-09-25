@@ -1,0 +1,44 @@
+[asr-0] buffer scanned: 'saa kasa bebree yɛɛ'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-1] buffer scanned: 'saa kasa bebree yɛɛ wotorɔ sɛ m nyin asekyerɛ nyinaa'
+  StreamingScriptureDetector: 1 Timoteo 2:11 (conf=0.49)
+  LLMOnlyDetector: none
+
+[asr-2] buffer scanned: 'm nyin asekyerɛ nyinaa aka ho ama me ɛno enti'
+  StreamingScriptureDetector: Yeremia 22:16 (conf=0.55)
+  LLMOnlyDetector: none
+
+[asr-3] buffer scanned: 'ama me ɛno enti neyɛyɛ wɔde mpodetee'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-4] buffer scanned: 'ama me ɛno enti neyɛyɛ wɔde mpodetee sɛ fidua yi na anka meyɛ'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-0] buffer scanned: 'saa kasa bebree yɛɛ wɔtorɔ sem yin'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-7] buffer scanned: 'sofoɔ anaa talen sɛ wɔnhwa so naa talen sɛ wɔn wia so kerɛ wɔn mpo sɛ wɔmfa nkɔyɛ ao mpo sɛ wɔmfa nkɔ yɛ adwuma mobra a wɔkɔeɛnodi ɛkan yɛ'
+  StreamingScriptureDetector: Eksodɔs 5:11 (conf=0.57)
+  LLMOnlyDetector: none
+
+[asr-9] buffer scanned: 'ɛkan yɛ maane num ai num papaa baa ɔho teɔmana 1u a ɔtɔ s'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-11] buffer scanned: 'num ai num papaa baa ɔho teɔmana 1u a ɔtɔ s ɛbaaho nte ɔmaana 1u nɔtɔ se nʼɔmannbie bier nke aho omaanabie bier nkaa ho ɔnyaa nan na neyɛ maano'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+
+[asr-13] buffer scanned: 'bier nke aho omaanabie bier nkaa ho ɔnyaa nan na neyɛ maano ɔnyaanan na neyɛmaa no baako no ɔhwɛeɛ ne si ako no ɔhwɛeɛ ne siɔde kɔsie yi na agya'
+  StreamingScriptureDetector: 1 Ahemfo 19:6 (conf=0.56)
+  LLMOnlyDetector: none
+
+[asr-19] buffer scanned: 'wʼanum wo de anum kaa ho nhira nka ho nunkaah nsranka n abie ngo de bia aka ho nsranka beingu deabi aka wo nsiranka wo a me maa wo baapenankame'
+  StreamingScriptureDetector: none
+  LLMOnlyDetector: none
+

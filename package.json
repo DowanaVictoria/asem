@@ -1,0 +1,17 @@
+{
+  "name": "asem_system_3",
+  "version": "1.0.0",
+  "description": "Real-time, AI-assisted presentation platform for Twi-language church sermons. It transcribes live speech, suggests matching Bible verses in real time, and lets an operator push verses to audience display screens.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "openai": "^7.10.0",
+    "ws": "^8.21.3"
+  }
+}

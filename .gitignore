@@ -6,19 +6,43 @@ venv/
 
 # Node
 frontend/node_modules/
+node_modules/
 
 # OS
 .DS_Store
 
-# Large model weights / archives / caches — not suited for plain git
+# Large model weights / archives / caches — not suited for plain git.
+# Live model weights are tracked in a separate repo (with Git LFS) instead.
 model-001.safetensors
 model-002.safetensors
 *.zip
-mms-twi-finetuned/checkpoint-*/
+mms-twi-finetuned/
+mms-twi-finetuned-fina/
+abena-twi-finetuned/
+abena-twi-finetuned2/
+abena-twi-finetuned-kaggle/
+abena-twi-finetuned-kaggle2/
+me5-base-twi-finetuned/
+minilm-twi-finetuned/
+checkpoints/
 models/
 
-# Data assets (datasets, FAISS indices, audio, generated json/csv) — see data/README
-data/
+# Data assets (datasets, FAISS indices, audio, generated json/csv) — see data/README.
+# Everything in data/ is excluded EXCEPT the minimal working set the live app
+# actually reads: the Bible DB, and the active embedding model's content index
+# (its reference_index.faiss is excluded too — Layer 2 is disabled, and it's 676MB).
+data/*
+!data/twi_bible.db
+!data/indices/
+data/indices/*
+!data/indices/abena-twi-finetuned2/
+data/indices/abena-twi-finetuned2/*
+!data/indices/abena-twi-finetuned2/content_index.faiss
+!data/indices/abena-twi-finetuned2/content_metadata.json
+!data/indices/abena-twi-finetuned2/reference_metadata.json
+
+# Generated TTS audio dataset (75k+ .wav files, ~15GB) — see generatedata.py
+twi_citations_dataset/
 
 # Local env
 .env

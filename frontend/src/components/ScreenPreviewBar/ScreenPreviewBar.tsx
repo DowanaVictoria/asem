@@ -1,9 +1,11 @@
-import { ExternalLink, Trash2, Monitor, MonitorOff, PlusCircle, EyeOff, X } from 'lucide-react'
+import { ExternalLink, Trash2, Monitor, MonitorOff, PlusCircle, EyeOff, X, ChevronLeft, ChevronRight } from 'lucide-react'
 import { usePresentationStore } from '../../stores/presentationStore'
-import type { Screen } from '../../types'
+import { useVerseNav } from '../../hooks/useVerseNav'
+import type { Screen, ScriptureHit } from '../../types'
 
 export function ScreenPreviewBar() {
   const { screens, toggleScreen, clearScreen, clearAll, addScreen, removeScreen } = usePresentationStore()
+  const { step, loadingScreenId } = useVerseNav()
 
   const openScreenWindow = (screenId: string) => {
     window.open(`/screen/${screenId}`, `asem-${screenId}`, 'width=1280,height=720,menubar=no,toolbar=no')
@@ -39,6 +41,8 @@ export function ScreenPreviewBar() {
             onToggle={() => toggleScreen(screen.id)}
             onClear={() => clearScreen(screen.id)}
             onRemove={() => removeScreen(screen.id)}
+            onStepVerse={step}
+            verseNavLoading={loadingScreenId === screen.id}
           />
         ))}
 
@@ -62,9 +66,11 @@ interface ScreenCardProps {
   onToggle: () => void
   onClear: () => void
   onRemove: () => void
+  onStepVerse: (screenId: string, current: ScriptureHit, direction: 'next' | 'prev') => void
+  verseNavLoading: boolean
 }
 
-function ScreenCard({ screen, onOpen, onToggle, onClear, onRemove }: ScreenCardProps) {
+function ScreenCard({ screen, onOpen, onToggle, onClear, onRemove, onStepVerse, verseNavLoading }: ScreenCardProps) {
   const hasContent = screen.current_item !== null
   const scripture = screen.current_item?.type === 'scripture' ? screen.current_item.scripture : null
 
@@ -91,6 +97,30 @@ function ScreenCard({ screen, onOpen, onToggle, onClear, onRemove }: ScreenCardP
               <p className="text-[10px] text-white/70 text-center leading-relaxed line-clamp-4">
                 {scripture.bible_text}
               </p>
+
+              {/* Manual verse navigation — step to the next/previous verse */}
+              <button
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onStepVerse(screen.id, scripture, 'prev')
+                }}
+                disabled={verseNavLoading}
+                title="Previous verse"
+                className="absolute left-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/50 hover:bg-black/70 text-white/60 hover:text-white border border-white/10 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onStepVerse(screen.id, scripture, 'next')
+                }}
+                disabled={verseNavLoading}
+                title="Next verse"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/50 hover:bg-black/70 text-white/60 hover:text-white border border-white/10 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                <ChevronRight size={14} />
+              </button>
             </div>
           ) : screen.current_item?.type === 'announcement' ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center px-5 bg-[#0a0818]">

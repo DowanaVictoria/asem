@@ -1,3 +1,11 @@
+import os
+
+# faiss and torch each bundle their own libomp.dylib on macOS; loading both
+# (scanner init below pulls in both) races their OpenMP runtimes and can
+# segfault. Must be set before those libraries are imported anywhere.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import asyncio
 import logging
 from contextlib import asynccontextmanager
@@ -9,12 +17,13 @@ from backend.config import settings
 from backend.kafka.producer import KafkaTranscriptionProducer
 from backend.kafka.consumer import KafkaScriptureConsumer
 from backend.whisper.mock_asr import MockASRWorker
-from backend.scanner import get_detector
+from backend.scanner import get_detector, get_comparison_detector
 from backend.ws.connection_manager import ConnectionManager
 from backend.ws.operator_ws import router as ws_router
 from backend.ws.audio_ws import router as audio_router
 from backend.api.search import router as search_router
 from backend.api.type_scan import router as type_scan_router
+from backend.api.verse_nav import router as verse_nav_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("main")
@@ -23,6 +32,7 @@ log = logging.getLogger("main")
 # Accessed by operator_ws.py via `from backend.main import ...`
 manager = ConnectionManager()
 detector = get_detector()
+comparison_detector = get_comparison_detector()  # None unless COMPARE_SCANNERS=true
 producer: KafkaTranscriptionProducer | None = None
 asr_worker: MockASRWorker | None = None
 scripture_consumer: KafkaScriptureConsumer | None = None
@@ -151,6 +161,7 @@ async def lifespan(app: FastAPI):
         bootstrap_servers=settings.kafka_bootstrap,
         detector=detector,
         ws_broadcast_queue=ws_queue,
+        compare_detector=comparison_detector,
     )
     await scripture_consumer.start()
 
@@ -174,6 +185,15 @@ async def lifespan(app: FastAPI):
         t.cancel()
     await scripture_consumer.stop()
     await producer.stop()
+    # close anything holding background resources (RealtimeLLMDetector's
+    # WebSocket loop thread) — the primary detector, its nested LLM tier, and
+    # the comparison detector. Harmless no-op for the rest.
+    for d in (detector, getattr(detector, "llm_detector", None), comparison_detector):
+        if d is not None and hasattr(d, "close"):
+            try:
+                d.close()
+            except Exception:
+                log.exception("detector.close() failed")
     log.info("Shutdown complete.")
 
 
@@ -192,6 +212,7 @@ app.include_router(ws_router)
 app.include_router(audio_router)
 app.include_router(search_router)
 app.include_router(type_scan_router)
+app.include_router(verse_nav_router)
 
 
 @app.get("/healthz")

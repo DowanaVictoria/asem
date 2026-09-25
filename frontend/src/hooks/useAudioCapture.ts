@@ -9,6 +9,26 @@ export interface AudioDevice {
   label: string
 }
 
+// Average every channel down to one. Reading only channel 0 silently drops
+// content whenever a file isn't mono with identical L/R (common for AAC/M4A
+// recordings from phones or Zoom/Teams exports) — MP3 voice exports mostly
+// hide this because they're usually mono or have duplicate channels, but a
+// real stereo file would transcribe a degraded/partial signal.
+function downmixToMono(buffer: AudioBuffer): Float32Array {
+  if (buffer.numberOfChannels === 1) {
+    return buffer.getChannelData(0)
+  }
+  const length = buffer.length
+  const mixed = new Float32Array(length)
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch)
+    for (let i = 0; i < length; i++) {
+      mixed[i] += data[i] / buffer.numberOfChannels
+    }
+  }
+  return mixed
+}
+
 export function useAudioCapture() {
   const [isCapturing, setIsCapturing]   = useState(false)
   const [isPaused,    setIsPaused]      = useState(false)
@@ -207,7 +227,7 @@ export function useAudioCapture() {
       const audioBuffer = await decodeCtx.decodeAudioData(arrayBuffer)
       await decodeCtx.close()
 
-      const pcmFull      = audioBuffer.getChannelData(0)
+      const pcmFull      = downmixToMono(audioBuffer)
       const totalSamples = pcmFull.length
       const durationSec  = totalSamples / TARGET_RATE
 

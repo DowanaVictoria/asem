@@ -20,12 +20,14 @@ log = logging.getLogger("asr")
 SAMPLE_RATE = 16000
 
 # Rolling window parameters
-WINDOW_SEC      = 3.5
+WINDOW_SEC      = 4.0
 STEP_SEC        = 2.0
 WINDOW_SAMPLES  = int(SAMPLE_RATE * WINDOW_SEC)    # 56 000
 STEP_SAMPLES    = int(SAMPLE_RATE * STEP_SEC)      # 32 000
 
 MAX_QUEUE_SAMPLES   = int(SAMPLE_RATE * 30)
+LA_MAX_SEGMENT_SEC  = 12.0  # force a commit+reset if a segment grows past this with no pause
+MMS_BASE_MODEL      = "facebook/mms-1b-all"
 MMS_TWI_LANG        = "aka"
 NO_SPEECH_THRESHOLD = 0.6
 REPETITION_PENALTY  = 1.3
@@ -79,62 +81,85 @@ class WhisperASRWorker:
 
         self._is_mms = "mms" in model_name.lower()
 
-        # MMS (Wav2Vec2) has limited MPS op coverage — keep it on CPU with full threads.
-        # Whisper uses MPS when available (3-5x faster than single-threaded CPU).
-        if not self._is_mms and torch.backends.mps.is_available():
+        # MMS (Wav2Vec2) on MPS is gated behind settings.mms_use_mps (default
+        # off — see backend/config.py for the soak-test numbers backing this).
+        # Whisper always uses MPS when available (3-5x faster than CPU, and
+        # never carried the same "limited op coverage" concern).
+        use_mps = torch.backends.mps.is_available() and (
+            settings.mms_use_mps if self._is_mms else True
+        )
+        if use_mps:
             device = "mps"
             infer_dtype = torch.float16
+            target_cpu_threads = None  # not applicable on MPS
         else:
             device = "cpu"
-            # MMS uses load_adapter() which spawns loky workers — keep threads=1
-            # to avoid crashing on macOS. Whisper CPU fallback gets more threads.
-            torch.set_num_threads(1 if self._is_mms else min(4, os.cpu_count() or 1))
+            if self._is_mms:
+                # load_adapter() below spawns loky worker processes — keep
+                # threads=1 only for that one-time call, to avoid a known
+                # macOS crash. Raised back up near the end of __init__ (see
+                # target_cpu_threads below): normal inference never touches
+                # loky, and running single-threaded the whole session was
+                # needlessly slow — benchmarked ~7s/4s-chunk at 1 thread vs
+                # ~0.7s/4s-chunk at 8.
+                torch.set_num_threads(1)
+                target_cpu_threads = min(8, os.cpu_count() or 1)
+            else:
+                # Whisper CPU fallback gets more threads (no loky involved).
+                target_cpu_threads = min(4, os.cpu_count() or 1)
+                torch.set_num_threads(target_cpu_threads)
             infer_dtype = torch.float32
 
         log.info("Loading ASR model '%s' on %s (dtype=%s) ...", model_name, device, infer_dtype)
 
-        # if self._is_mms:
-        #     from transformers import Wav2Vec2ForCTC, AutoProcessor
-        #     processor = AutoProcessor.from_pretrained(model_name)
-        #     model_obj = Wav2Vec2ForCTC.from_pretrained(model_name)
-        #     # processor.tokenizer.set_target_lang(MMS_TWI_LANG)
-        #     # model_obj.load_adapter(MMS_TWI_LANG)
-        #     self._pipe = hf_pipeline(
-        #         "automatic-speech-recognition",
-        #         model=model_obj,
-        #         tokenizer=processor.tokenizer,
-        #         feature_extractor=processor.feature_extractor,
-        #         device=device,
-        #         dtype=infer_dtype,
-        #     )
         if self._is_mms:
-            import torch
-            from torch import nn
             from transformers import Wav2Vec2ForCTC, AutoProcessor
-            from safetensors.torch import load_file
-            
-            # 1. Load the massive base model
-            base_model_id = "facebook/mms-1b-all" 
-            
-            # 2. Load YOUR custom tokenizer from your fine-tuned folder (this captures the 42 vocab size)
-            processor = AutoProcessor.from_pretrained(model_name)
-            model_obj = Wav2Vec2ForCTC.from_pretrained(base_model_id)
-            
-            # 3. The Magic Fix: Resize the model's output layer to match your custom vocabulary!
-            new_vocab_size = len(processor.tokenizer)
-            model_obj.lm_head = nn.Linear(model_obj.config.hidden_size, new_vocab_size)
-            
-            # 4. Inject your local fine-tuned weights
-            adapter_path = os.path.join(model_name, "adapter.aka.safetensors")
-            
-            if os.path.exists(adapter_path):
-                local_weights = load_file(adapter_path)
-                # Load the weights into our newly resized model
-                model_obj.load_state_dict(local_weights, strict=False)
-                log.info("Successfully injected Twi adapter weights with custom vocab size: %d", new_vocab_size)
-            else:
-                log.error("Could not find adapter file at %s", adapter_path)
 
+            adapter_file = os.path.join(model_name, f"adapter.{MMS_TWI_LANG}.safetensors")
+            processor = None
+            model_obj = None
+
+            if os.path.isdir(model_name) and os.path.exists(adapter_file):
+                try:
+                    log.info(
+                        "Loading fine-tuned Twi adapter from '%s' on base %s ...",
+                        model_name, MMS_BASE_MODEL,
+                    )
+                    processor = AutoProcessor.from_pretrained(model_name)
+                    model_obj = Wav2Vec2ForCTC.from_pretrained(MMS_BASE_MODEL)
+                    # load_adapter() resolves "adapter.<lang>.safetensors" relative to
+                    # config._name_or_path — point it at the local fine-tuned dir instead
+                    # of the base model's own hub repo, and let it auto-resize lm_head
+                    # to match the fine-tuned vocab.
+                    model_obj.config._name_or_path = model_name
+                except Exception:
+                    log.exception(
+                        "Failed to load fine-tuned adapter from '%s' — falling back to base %s",
+                        model_name, MMS_BASE_MODEL,
+                    )
+                    processor = None
+                    model_obj = None
+            else:
+                log.warning(
+                    "No fine-tuned adapter found at '%s' (expected %s) — falling back to base %s",
+                    model_name, adapter_file, MMS_BASE_MODEL,
+                )
+
+            if model_obj is None:
+                processor = AutoProcessor.from_pretrained(MMS_BASE_MODEL)
+                model_obj = Wav2Vec2ForCTC.from_pretrained(MMS_BASE_MODEL)
+
+            processor.tokenizer.set_target_lang(MMS_TWI_LANG)
+            model_obj.load_adapter(MMS_TWI_LANG)
+            # The loky-crash risk was specific to load_adapter() just above —
+            # it's returned now, so this thread count is safe to raise. (It
+            # gets clobbered back down by Silero VAD's torch.hub.load() a bit
+            # further below regardless, which is why it's reapplied again at
+            # the very end of __init__, right before warmup — this earlier
+            # bump only matters if VAD is disabled and skips that call.
+            # None on MPS — thread count is a CPU-only concept.)
+            if target_cpu_threads is not None:
+                torch.set_num_threads(target_cpu_threads)
             self._pipe = hf_pipeline(
                 "automatic-speech-recognition",
                 model=model_obj,
@@ -153,6 +178,29 @@ class WhisperASRWorker:
 
         log.info("ASR model ready (%s).", "MMS/Akan" if self._is_mms else model_name)
 
+        # Optional n-gram-LM beam-search decoder for the MMS/CTC path.
+        self._lm_decoder = None
+        if self._is_mms and settings.asr_lm_enabled:
+            try:
+                import torch as _torch
+                from backend.whisper.asr_lm.ctc_lm_decoder import LMDecoder
+                lm_path = settings.asr_lm_path
+                if not os.path.isabs(lm_path):
+                    lm_path = os.path.join(
+                        os.path.dirname(os.path.dirname(os.path.dirname(__file__))), lm_path)
+                self._lm_decoder = LMDecoder.from_tokenizer(
+                    self._pipe.tokenizer, self._pipe.model.lm_head.out_features,
+                    lm_path=lm_path, alpha=settings.asr_lm_alpha,
+                    beta=settings.asr_lm_beta, beam_width=settings.asr_lm_beam_width,
+                )
+                self._lm_torch = _torch
+                log.info("MMS n-gram LM decoder enabled (alpha=%.2f beta=%.2f beam=%d, lm=%s)",
+                         settings.asr_lm_alpha, settings.asr_lm_beta,
+                         settings.asr_lm_beam_width, lm_path)
+            except Exception:
+                log.exception("Failed to build LM decoder — falling back to greedy CTC")
+                self._lm_decoder = None
+
         self._la_enabled = settings.la_enabled
         self._vad = VoiceActivityDetector(
             enabled=settings.vad_enabled,
@@ -169,9 +217,19 @@ class WhisperASRWorker:
         self._running     = False
         self._task: asyncio.Task | None = None
 
-        self._buffer        = np.zeros(0, dtype=np.float32)
-        self._chunk_idx     = 0
-        self._session_start = 0.0
+        self._buffer          = np.zeros(0, dtype=np.float32)
+        self._chunk_idx       = 0
+        self._session_start   = 0.0
+        self._la_last_samples = 0  # buffer size (samples) as of the last LA pass
+
+        if device == "cpu" and target_cpu_threads is not None:
+            # Silero VAD's torch.hub.load() just above silently resets
+            # torch's thread count to 1 as a side effect of loading its
+            # model — reapply ours now that everything that could clobber it
+            # (load_adapter's loky workers, VAD) has already run, so both
+            # this warmup pass and every live inference call for the rest of
+            # the session actually get the intended thread count.
+            torch.set_num_threads(target_cpu_threads)
 
         log.info("Running warmup pass to trigger JIT compilation...")
         self._transcribe(np.zeros(SAMPLE_RATE * 2, dtype=np.float32))
@@ -186,6 +244,7 @@ class WhisperASRWorker:
         self._buffer        = np.zeros(0, dtype=np.float32)
         self._chunk_idx     = 0
         self._session_start = time.time()
+        self._la_last_samples = 0
         self._la.reset()
         self._task = asyncio.create_task(self._transcribe_loop(), name="asr-transcribe")
         log.info("ASRWorker started (session=%s, la=%s)", self._session_id, self._la_enabled)
@@ -195,6 +254,7 @@ class WhisperASRWorker:
         if self._task and not self._task.done():
             self._task.cancel()
         self._buffer = np.zeros(0, dtype=np.float32)
+        self._la_last_samples = 0
         self._la.reset()
         log.info("ASRWorker stopped")
 
@@ -235,22 +295,34 @@ class WhisperASRWorker:
             log.exception("ASR transcribe loop error")
 
     async def _step_la(self):
-        """One LocalAgreement step: overlapping 3.5s window → confirm → emit."""
-        window_samples = WINDOW_SAMPLES
-        step_samples   = STEP_SAMPLES
+        """
+        One LocalAgreement step over a GROWING segment buffer.
+
+        LocalAgreement-2 only makes sense when consecutive hypotheses share the
+        same starting point in time — that's what lets "did the two passes
+        agree on the first few words?" mean anything. The old version here
+        transcribed a fixed-size window that *slid* forward each pass (window
+        N+1 started 2s later than window N), so the two hypotheses never
+        shared a starting point and agreement could never be found even
+        though the underlying audio genuinely did overlap. This version keeps
+        the segment's start fixed and lets it grow until a pause or the
+        LA_MAX_SEGMENT_SEC safety cap forces a reset.
+        """
+        min_new_samples = STEP_SAMPLES  # wait for ~2s of new audio between passes
 
         async with self._buffer_lock:
-            ready = len(self._buffer) >= window_samples
+            grown_enough = (len(self._buffer) - self._la_last_samples) >= min_new_samples
+            ready = len(self._buffer) >= WINDOW_SAMPLES and grown_enough
             if ready:
                 queued_s = len(self._buffer) / SAMPLE_RATE
-                window = self._buffer[:window_samples:].copy()
-                self._buffer = self._buffer[step_samples:]
+                window = self._buffer.copy()  # whole growing segment, not a slice
+                self._la_last_samples = len(self._buffer)
 
         if not ready:
             await asyncio.sleep(0.1)
             return
 
-        log.info("[LA] chunk pulled — buffer depth: %.2fs", queued_s)
+        log.info("[LA] segment length: %.2fs", queued_s)
         t0 = time.perf_counter()
         h_n = await asyncio.to_thread(self._transcribe, window)
         log.info("[LA] inference took %.3fs", time.perf_counter() - t0)
@@ -264,10 +336,21 @@ class WhisperASRWorker:
             await self._emit(text)
             log.info("[LA] emit #%d (%d words): %s", self._chunk_idx, len(new_words), text[:80])
 
+        if queued_s >= LA_MAX_SEGMENT_SEC:
+            log.info("[LA] segment hit %.1fs cap — committing and starting a new segment", queued_s)
+            async with self._buffer_lock:
+                self._buffer = np.zeros(0, dtype=np.float32)
+            self._la.reset()
+            self._la_last_samples = 0
+
     async def _step_direct(self):
         """One direct step: 3s chunk → transcribe → emit immediately (legacy behaviour)."""
-        chunk_samples   = int(SAMPLE_RATE * 0.3)
-        overlap_samples = int(SAMPLE_RATE * 0.0)
+        chunk_samples   = int(SAMPLE_RATE * 4.0)
+        # Overlap between consecutive windows. Disabled for now: the 2s overlap
+        # re-transcribed and re-emitted the same audio, so every word near a
+        # boundary reached the scanner ~twice. Set back to SAMPLE_RATE * 2.0 to
+        # restore boundary-word coverage (at the cost of duplicates).
+        overlap_samples = 0
 
         async with self._buffer_lock:
             ready = len(self._buffer) >= chunk_samples
@@ -315,7 +398,20 @@ class WhisperASRWorker:
 
     def _transcribe(self, audio: np.ndarray) -> list:
         """Run inference; return a list of words."""
-        if self._is_mms:
+        if self._is_mms and self._lm_decoder is not None:
+            # n-gram-LM beam search over the raw CTC logits
+            fe = self._pipe.feature_extractor
+            iv = fe(audio, sampling_rate=SAMPLE_RATE, return_tensors="pt").input_values
+            # feature_extractor() always returns a plain CPU tensor — unlike
+            # calling self._pipe(...) directly (the non-LM branch below),
+            # which handles device placement internally. Move it to wherever
+            # the model actually lives (mps when MMS_USE_MPS=true) or this
+            # crashes with a device-mismatch RuntimeError.
+            iv = iv.to(self._pipe.device)
+            with self._lm_torch.no_grad():
+                logits = self._pipe.model(iv).logits[0].float().cpu().numpy()
+            text = self._lm_decoder.decode(logits).strip()
+        elif self._is_mms:
             result = self._pipe({"array": audio, "sampling_rate": SAMPLE_RATE})
             text = result.get("text", "").strip()
         else:

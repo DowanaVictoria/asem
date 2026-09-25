@@ -6,7 +6,7 @@ Run this on Google Colab with a GPU runtime (T4 or better).
 SETUP (run in Colab cells before this script):
   from google.colab import drive
   drive.mount('/content/drive')
-  !pip install transformers datasets evaluate jiwer torchaudio safetensors
+  !pip install transformers datasets evaluate jiwer torchaudio safetensors torchcodec
 
 DATA FORMAT:
   Asante-Twi Bible dataset structure:
@@ -26,18 +26,43 @@ MULTI-SESSION USAGE (free Colab T4):
     Session 3 → SESSION_NUM = 2  (samples 10000–15000)
     Session 4 → SESSION_NUM = 3  (samples 15000–20000)
     Session 5 → SESSION_NUM = 4  (samples 20000–21348)
-  Each session resumes from the last saved checkpoint automatically.
+  Each session resumes from the last saved checkpoint automatically — this now
+  actually resumes Trainer's step count / optimizer / LR schedule, not just the
+  model weights (see fix notes below).
 
 OUTPUT:
   Saved to Google Drive at DRIVE_OUTPUT_DIR so it survives session end.
   Final step: set WHISPER_MODEL=./mms-twi-finetuned in .env
+
+FIXES vs the previous version of this script:
+  1. `trainer.train(resume_from_checkpoint=...)` was being called with the
+     resume argument commented out. Model *weights* were still loaded from the
+     last checkpoint, but Trainer's step count and LR schedule silently reset
+     to zero every session — so the learning rate ramped up to LEARNING_RATE
+     and decayed back down on every single session instead of annealing once
+     across the full 5-session curriculum. That's the likely cause of the
+     noisy, non-converging loss/WER seen across checkpoint-200/300.
+  2. The checkpoint picked to resume from was `sorted(glob.glob(...))[-1]` —
+     a plain string sort. "checkpoint-1000" sorts *before* "checkpoint-200"
+     alphabetically, so once step counts cross a digit-width boundary this
+     could silently resume from an earlier, less-trained checkpoint. Replaced
+     with transformers' own `get_last_checkpoint()`, which sorts numerically
+     and validates the checkpoint directory is actually complete.
+
+CAVEAT: resuming Trainer state across sessions with a *different* per-session
+dataset size means the LR scheduler's "total steps" is recomputed fresh each
+session from this session's chunk size, while global_step carries over from
+before. If a resumed global_step is already >= this session's freshly
+computed total steps, Trainer will treat training as already finished for
+that session (near-zero effective learning). Watch the printed step counts
+and eval_wer at the end of each session — if a session's eval_wer doesn't
+move at all, that's the symptom to look for.
 """
 
 import glob
 import json
 import os
 import re
-import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Union
@@ -57,14 +82,17 @@ from transformers import (
     Trainer,
 )
 from transformers.models.wav2vec2.modeling_wav2vec2 import WAV2VEC2_ADAPTER_SAFE_FILE
+from transformers.trainer_utils import get_last_checkpoint
+
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 # ── Config — change these every session ───────────────────────────────────────
 
-SESSION_NUM       = 0       # ← increment each new Colab session: 0, 1, 2, 3, 4
+SESSION_NUM       = 4       # ← increment each new Colab session: 0, 1, 2, 3, 4
 MAX_TRAIN_SAMPLES = 5000    # samples per session (safe for T4 in ~10hrs)
 
 # Google Drive paths
-ZIP_PATH          = "/content/drive/MyDrive/asante-twi.tgz"
+ZIP_PATH          = "/content/drive/MyDrive/asante-twi.zip"
 EXTRACT_TO        = "/content/asante-twi"          # local SSD — fast, deleted on session end
 DRIVE_OUTPUT_DIR  = "/content/drive/MyDrive/mms-twi-finetuned"  # persists on Drive
 
@@ -73,25 +101,29 @@ TARGET_LANG       = "aka"
 BASE_MODEL        = "facebook/mms-1b-all"
 
 # Training
-BATCH_SIZE        = 16     # reduce to 8 if you get CUDA out of memory
-NUM_EPOCHS        = 3      # 3 epochs per chunk is enough — model sees all data across sessions
-LEARNING_RATE     = 1e-3
-WARMUP_STEPS      = 50
-SAVE_STEPS        = 100
-EVAL_STEPS        = 100
-LOG_STEPS         = 50
+BATCH_SIZE               = 2      # reduce further if you get CUDA out of memory
+GRADIENT_ACCUMULATION    = 4      # effective batch size = BATCH_SIZE * GRADIENT_ACCUMULATION = 8
+NUM_EPOCHS                = 3     # 3 epochs per chunk is enough — model sees all data across sessions
+LEARNING_RATE             = 1e-3
+WARMUP_STEPS              = 50
+SAVE_STEPS                = 100
+EVAL_STEPS                = 100
+LOG_STEPS                 = 50
+MAX_INPUT_LENGTH          = 16000 * 10   # drop clips longer than 10 seconds
 
 # ── Step 0: Unzip dataset ──────────────────────────────────────────────────────
 
+import zipfile
+
 if not os.path.exists(EXTRACT_TO):
     print(f"Extracting {ZIP_PATH} → {EXTRACT_TO} ...")
-    with tarfile.open(ZIP_PATH, "r:gz") as t:
-        t.extractall(EXTRACT_TO)
+    with zipfile.ZipFile(ZIP_PATH, "r") as z:
+        z.extractall(EXTRACT_TO)
     print("Extraction complete.")
 else:
     print(f"Already extracted at {EXTRACT_TO} — skipping.")
 
-# The tgz may extract with a nested folder — find where train/ actually lives
+# The zip may extract with a nested folder — find where train/ actually lives
 _candidates = [
     EXTRACT_TO,
     os.path.join(EXTRACT_TO, "asante-twi"),
@@ -119,11 +151,20 @@ train_df = load_split(os.path.join(DATA_ROOT, "train"))
 dev_df   = load_split(os.path.join(DATA_ROOT, "dev"))
 test_df  = load_split(os.path.join(DATA_ROOT, "test"))
 print(f"Total — Train: {len(train_df)} | Dev: {len(dev_df)} | Test: {len(test_df)}")
-if len(train_df) == 0:
-    import subprocess
-    print("WARNING: no data found. Listing extracted contents:")
-    print(subprocess.getoutput(f"find {EXTRACT_TO} -maxdepth 4 -type d | head -30"))
-    raise RuntimeError(f"No .flac/.txt pairs found under {DATA_ROOT}. Check DATA_ROOT above.")
+
+for split_name, split_df in [("train", train_df), ("dev", dev_df), ("test", test_df)]:
+    if len(split_df) == 0:
+        import subprocess
+        split_dir = os.path.join(DATA_ROOT, split_name)
+        print(f"WARNING: '{split_name}' split loaded 0 .flac/.txt pairs.")
+        print(f"  Directory exists: {os.path.isdir(split_dir)}")
+        print(f"  Contents of {DATA_ROOT}: {os.listdir(DATA_ROOT) if os.path.isdir(DATA_ROOT) else 'DATA_ROOT missing'}")
+        print(subprocess.getoutput(f"find {EXTRACT_TO} -maxdepth 4 -type d | head -30"))
+        raise RuntimeError(
+            f"No .flac/.txt pairs found for split '{split_name}' under {split_dir}. "
+            "Check the folder name/contents above before continuing — an empty "
+            "dev or test split will silently break vocab building and eval below."
+        )
 
 # Shuffle train with fixed seed so chunks are consistent across sessions
 train_df = train_df.sample(frac=1, random_state=42).reset_index(drop=True)
@@ -214,9 +255,18 @@ def prepare_dataset(batch):
     return batch
 
 print("Preprocessing audio...")
-train_data = train_data.map(prepare_dataset, remove_columns=train_data.column_names, num_proc=1)
+train_data = train_data.map(
+    prepare_dataset,
+    remove_columns=train_data.column_names,
+    num_proc=1,
+    writer_batch_size=200,   # flush to disk more often instead of buffering
+)
 dev_data   = dev_data.map(prepare_dataset, remove_columns=dev_data.column_names, num_proc=1)
 test_data  = test_data.map(prepare_dataset, remove_columns=test_data.column_names, num_proc=1)
+
+train_data = train_data.filter(lambda x: x["input_length"] < MAX_INPUT_LENGTH)
+dev_data   = dev_data.filter(lambda x: x["input_length"] < MAX_INPUT_LENGTH)
+print(f"After length filter — Train: {len(train_data)} | Dev: {len(dev_data)}")
 
 # ── Step 4: Data collator ─────────────────────────────────────────────────────
 
@@ -252,9 +302,10 @@ def compute_metrics(pred):
 
 # ── Step 6: Model ─────────────────────────────────────────────────────────────
 
-# On session 0 load from HuggingFace; later sessions load from Drive checkpoint
-checkpoints = sorted(glob.glob(os.path.join(DRIVE_OUTPUT_DIR, "checkpoint-*")))
-last_checkpoint = checkpoints[-1] if checkpoints else None
+# On session 0 load from HuggingFace; later sessions load from Drive checkpoint.
+# get_last_checkpoint() sorts by step number (not alphabetically) and validates
+# the directory actually has a complete checkpoint before returning it.
+last_checkpoint = get_last_checkpoint(DRIVE_OUTPUT_DIR) if os.path.isdir(DRIVE_OUTPUT_DIR) else None
 
 if last_checkpoint:
     print(f"Resuming from checkpoint: {last_checkpoint}")
@@ -293,7 +344,8 @@ training_args = TrainingArguments(
     output_dir=DRIVE_OUTPUT_DIR,    # save directly to Drive so checkpoints persist
     group_by_length=True,
     per_device_train_batch_size=BATCH_SIZE,
-    evaluation_strategy="steps",
+    gradient_accumulation_steps=GRADIENT_ACCUMULATION,
+    eval_strategy="steps",
     num_train_epochs=NUM_EPOCHS,
     gradient_checkpointing=True,
     fp16=True,
@@ -315,10 +367,12 @@ trainer = Trainer(
     compute_metrics=compute_metrics,
     train_dataset=train_data,
     eval_dataset=dev_data,
-    tokenizer=processor.feature_extractor,
+    processing_class=processor.feature_extractor,
 )
 
 print(f"Starting training (session {SESSION_NUM}, samples {start}–{end})...")
+# FIX: actually resume Trainer's step count / optimizer / LR schedule, not
+# just the model weights — previously this argument was commented out.
 trainer.train(resume_from_checkpoint=last_checkpoint)
 
 # ── Step 8: Save adapter ──────────────────────────────────────────────────────

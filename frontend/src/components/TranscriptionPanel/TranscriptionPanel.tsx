@@ -1,7 +1,32 @@
 import { useEffect, useRef, useMemo } from 'react'
+import type { ReactNode } from 'react'
 import { Mic, MicOff, Radio, BookOpen, FileAudio, ChevronDown, Square, Pause, Play } from 'lucide-react'
 import { useSessionStore } from '../../stores/sessionStore'
 import type { AudioDevice } from '../../hooks/useAudioCapture'
+
+/** Render `text` with the given character ranges wrapped in <mark>. Ranges are
+ *  clamped and de-overlapped; anything outside a range renders as plain text. */
+function renderHighlighted(text: string, ranges: { start: number; end: number }[]): ReactNode {
+  if (ranges.length === 0) return text
+  const sorted = [...ranges].sort((a, b) => a.start - b.start)
+  const parts: ReactNode[] = []
+  let cursor = 0
+  sorted.forEach((r, i) => {
+    const start = Math.max(cursor, Math.min(r.start, text.length))
+    const end = Math.max(start, Math.min(r.end, text.length))
+    if (start > cursor) parts.push(text.slice(cursor, start))
+    if (end > start) {
+      parts.push(
+        <mark key={i} className="bg-violet-500/25 text-violet-300 rounded px-0.5">
+          {text.slice(start, end)}
+        </mark>
+      )
+    }
+    cursor = Math.max(cursor, end)
+  })
+  if (cursor < text.length) parts.push(text.slice(cursor))
+  return parts
+}
 
 const ASR_MODELS = [
   { value: 'mock',    label: 'Mock (demo)' },
@@ -46,16 +71,29 @@ export function TranscriptionPanel({
   const { isLive, isModelLoading, transcript, scriptureHits } = useSessionStore()
   const bottomRef  = useRef<HTMLDivElement>(null)
 
-  const chunkHitMap = useMemo(() => {
-    const map = new Map<string, { reference: string; phrase: string; start: number; end: number }>()
+  // chunk_id → the verse refs matched from it + the exact char ranges to
+  // highlight. Built from every hit's provenance_spans, so a match that
+  // straddles two chunks highlights the right piece of each. Hits whose
+  // spans are all `approximate` (layer couldn't localize) get their
+  // reference tagged on the triggering chunk but no highlight.
+  const chunkSpanMap = useMemo(() => {
+    const map = new Map<string, { refs: Set<string>; ranges: { start: number; end: number }[] }>()
+    const ensure = (id: string) => {
+      let e = map.get(id)
+      if (!e) { e = { refs: new Set(), ranges: [] }; map.set(id, e) }
+      return e
+    }
     for (const hit of scriptureHits) {
-      if (hit.source_chunk_id) {
-        map.set(hit.source_chunk_id, {
-          reference: hit.reference,
-          phrase: hit.original_phrase ?? '',
-          start: hit.phrase_start ?? 0,
-          end: hit.phrase_end ?? 0,
-        })
+      const spans = hit.provenance_spans ?? []
+      const precise = spans.filter((s) => !s.approximate)
+      if (precise.length > 0) {
+        for (const s of precise) {
+          const e = ensure(s.chunk_id)
+          e.refs.add(hit.reference)
+          e.ranges.push({ start: s.char_start, end: s.char_end })
+        }
+      } else if (hit.source_chunk_id) {
+        ensure(hit.source_chunk_id).refs.add(hit.reference)
       }
     }
     return map
@@ -236,35 +274,22 @@ export function TranscriptionPanel({
           </div>
         )}
         {transcript.slice(0, -1).reverse().map((chunk) => {
-          const hit = chunkHitMap.get(chunk.id)
-          if (!hit) {
+          const entry = chunkSpanMap.get(chunk.id)
+          if (!entry) {
             return (
               <p key={chunk.id} className="text-[11px] text-white/30 leading-relaxed py-0.5">
                 {chunk.text}
               </p>
             )
           }
-          const lowerText   = chunk.text.toLowerCase()
-          const lowerPhrase = hit.phrase.toLowerCase()
-          const pos = lowerPhrase ? lowerText.indexOf(lowerPhrase) : -1
           return (
             <div key={chunk.id} className="py-0.5">
               <p className="text-[11px] text-white/40 leading-relaxed">
-                {pos === -1 ? (
-                  chunk.text
-                ) : (
-                  <>
-                    {chunk.text.slice(0, pos)}
-                    <mark className="bg-violet-500/25 text-violet-300 rounded px-0.5">
-                      {chunk.text.slice(pos, pos + hit.phrase.length)}
-                    </mark>
-                    {chunk.text.slice(pos + hit.phrase.length)}
-                  </>
-                )}
+                {renderHighlighted(chunk.text, entry.ranges)}
               </p>
               <span className="inline-flex items-center gap-1 text-[10px] text-violet-400/70 mt-0.5">
                 <BookOpen size={9} />
-                {hit.reference}
+                {[...entry.refs].join(', ')}
               </span>
             </div>
           )

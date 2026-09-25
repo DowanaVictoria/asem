@@ -40,19 +40,44 @@ export function SuggestionCard({ hit, highlight = false }: Props) {
           <p className="text-sm font-semibold text-white leading-tight">
             {hit.reference}
           </p>
-          {hit.context_snippet ? (
-            <p className="text-[11px] text-white/40 mt-1 leading-relaxed">
-              {hit.context_snippet.slice(0, hit.phrase_start)}
-              <mark className="bg-violet-500/30 text-violet-200 rounded px-0.5 not-italic font-medium">
-                {hit.context_snippet.slice(hit.phrase_start, hit.phrase_end)}
-              </mark>
-              {hit.context_snippet.slice(hit.phrase_end)}
-            </p>
-          ) : hit.original_phrase ? (
-            <p className="text-[11px] text-white/35 mt-0.5 italic truncate max-w-[180px]">
-              "{hit.original_phrase}"
-            </p>
-          ) : null}
+          {(() => {
+            const spans = hit.provenance_spans ?? []
+            const precise = spans.filter((s) => !s.approximate)
+            if (precise.length > 0) {
+              return (
+                <p className="text-[11px] text-white/40 mt-1 leading-relaxed">
+                  <span className="text-white/30">matched: </span>
+                  {precise.map((s, i) => (
+                    <span key={i}>
+                      {i > 0 && <span className="text-white/25"> … </span>}
+                      <mark className="bg-violet-500/30 text-violet-200 rounded px-0.5 not-italic font-medium">
+                        {s.text}
+                      </mark>
+                    </span>
+                  ))}
+                </p>
+              )
+            }
+            if (hit.context_snippet) {
+              return (
+                <p className="text-[11px] text-white/40 mt-1 leading-relaxed">
+                  {hit.context_snippet.slice(0, hit.phrase_start)}
+                  <mark className="bg-violet-500/30 text-violet-200 rounded px-0.5 not-italic font-medium">
+                    {hit.context_snippet.slice(hit.phrase_start, hit.phrase_end)}
+                  </mark>
+                  {hit.context_snippet.slice(hit.phrase_end)}
+                </p>
+              )
+            }
+            if (hit.original_phrase) {
+              return (
+                <p className="text-[11px] text-white/35 mt-0.5 italic truncate max-w-[180px]">
+                  "{hit.original_phrase}"
+                </p>
+              )
+            }
+            return null
+          })()}
         </div>
         <ConfidenceBadge method={hit.method} confidence={hit.confidence} />
       </div>

@@ -2552,11 +2552,12 @@ class ScriptureScanner:
         reference_metadata_path: str,
         content_index_path: str,
         content_metadata_path: str,
-        embedding_model: str = "me5-large",
+        embedding_model: str ="me5-large", # "abena"
         reference_threshold: float = 0.72,
         content_threshold: float = 0.72,
         top_k: int = 5,
         model=None,
+        use_embedding_layers: bool = True,
     ):
         self.conn = sqlite3.connect(bible_db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -2599,6 +2600,7 @@ class ScriptureScanner:
         self.reference_threshold = reference_threshold
         self.content_threshold = content_threshold
         self.top_k = top_k
+        self.use_embedding_layers = use_embedding_layers
 
         self.twi_converter = TwiNumberConverter()
 
@@ -2607,6 +2609,26 @@ class ScriptureScanner:
         self._quote_intro_re = re.compile(r"\b(" + "|".join(re.escape(w) for w in QUOTE_INTRO_WORDS) + r")\b", re.IGNORECASE)
         self._quote_end_re = re.compile(r"\b(" + "|".join(re.escape(w) for w in QUOTE_END_WORDS) + r")\b", re.IGNORECASE)
         self._keyword_re = re.compile(r"\b(" + "|".join(re.escape(w) for w in BIBLE_KEYWORDS) + r")\b", re.IGNORECASE)
+
+        # Semantic (typo/variant-tolerant) book-name matching — a small, brute-force
+        # comparison against every known book name/variant, computed once here.
+        # No FAISS index: at ~250-300 short strings, a direct dot product against
+        # all of them is effectively free, and unlike a fixed citation-pattern
+        # index it isn't limited to phrasings someone thought to pre-enumerate.
+        self.book_semantic_threshold = 0.78
+        self._book_variant_texts: List[str] = []
+        self._book_variant_canonical: List[str] = []
+        for canonical, variants in BOOK_VARIANTS.items():
+            for variant in [canonical] + variants:
+                self._book_variant_texts.append(variant.lower().strip())
+                self._book_variant_canonical.append(canonical)
+        variant_prefixed = (
+            [self._query_prefix + t for t in self._book_variant_texts]
+            if self._query_prefix else self._book_variant_texts
+        )
+        self._book_variant_matrix = self.model.encode(
+            variant_prefixed, normalize_embeddings=True, show_progress_bar=False
+        ).astype("float32")
 
         self._encode_cache: Dict[str, Any] = {}
 
@@ -2700,8 +2722,19 @@ class ScriptureScanner:
         timings["layer1_gazetteer"] = time.perf_counter() - t
         all_hits.extend(layer1)
 
+        layer1b: List[ScriptureHit] = []
+        if self.use_embedding_layers:
+            t = time.perf_counter()
+            layer1b = self._layer1b_semantic_gazetteer(normalized, transcript)
+            timings["layer1b_semantic_gazetteer"] = time.perf_counter() - t
+            all_hits.extend(layer1b)
+        else:
+            timings["layer1b_semantic_gazetteer"] = 0.0
+
+        gazetteer_hits = layer1 + layer1b
+
         # Early-exit: explicit reference found (book + chapter + verse) — skip embedding layers
-        if any(h.confidence >= 0.85 for h in layer1):
+        if any(h.confidence >= 0.85 for h in gazetteer_hits):
             t = time.perf_counter()
             layer6 = self._layer_direct_fuzzy_db(normalized, transcript)
             timings["layer6_fuzzy"] = time.perf_counter() - t
@@ -2714,31 +2747,46 @@ class ScriptureScanner:
                      total)
             return self._layer5_fuse(all_hits)
 
-        # Short-input gate: too few words for vector search to be meaningful
         word_count = len(normalized.split())
-        if word_count >= 6:
-            t = time.perf_counter()
-            layer2 = self._layer2_reference_vector(normalized, transcript)
-            timings["layer2_ref_vec"] = time.perf_counter() - t
-            all_hits.extend(layer2)
 
-            t = time.perf_counter()
-            layer3 = self._layer3_content_vector(normalized, transcript)
-            timings["layer3_content_vec"] = time.perf_counter() - t
-            all_hits.extend(layer3)
-        else:
+        if not self.use_embedding_layers:
+            # use_embedding_layers=False — only the regex/fuzzy layers above
+            # (0/1/1b) plus Layer 6 below run; 2/3/4/5 all call the embedding
+            # model and are skipped entirely. Weak/absent results here are
+            # meant to fall through to the LLM reranker in
+            # StreamingScriptureDetector.detect() instead.
             timings["layer2_ref_vec"] = 0.0
             timings["layer3_content_vec"] = 0.0
+            timings["layer4_quotes"] = 0.0
+            timings["layer5_short_fuzzy"] = 0.0
+        else:
+            # Short-input gate: too few words for vector search to be meaningful
+            if word_count >= 6:
+                # Layer 2 (reference vector) disabled — commented out, not deleted,
+                # so it can be re-enabled later without rewriting it.
+                # t = time.perf_counter()
+                # layer2 = self._layer2_reference_vector(normalized, transcript)
+                # timings["layer2_ref_vec"] = time.perf_counter() - t
+                # all_hits.extend(layer2)
+                timings["layer2_ref_vec"] = 0.0
 
-        t = time.perf_counter()
-        layer4 = self._layer4_quote_boundaries(normalized, transcript)
-        timings["layer4_quotes"] = time.perf_counter() - t
-        all_hits.extend(layer4)
+                t = time.perf_counter()
+                layer3 = self._layer3_content_vector(normalized, transcript)
+                timings["layer3_content_vec"] = time.perf_counter() - t
+                all_hits.extend(layer3)
+            else:
+                timings["layer2_ref_vec"] = 0.0
+                timings["layer3_content_vec"] = 0.0
 
-        t = time.perf_counter()
-        layer5 = self._layer_short_quote_fuzzy(normalized, transcript)
-        timings["layer5_short_fuzzy"] = time.perf_counter() - t
-        all_hits.extend(layer5)
+            t = time.perf_counter()
+            layer4 = self._layer4_quote_boundaries(normalized, transcript)
+            timings["layer4_quotes"] = time.perf_counter() - t
+            all_hits.extend(layer4)
+
+            t = time.perf_counter()
+            layer5 = self._layer_short_quote_fuzzy(normalized, transcript)
+            timings["layer5_short_fuzzy"] = time.perf_counter() - t
+            all_hits.extend(layer5)
 
         t = time.perf_counter()
         layer6 = self._layer_direct_fuzzy_db(normalized, transcript)
@@ -2797,6 +2845,82 @@ class ScriptureScanner:
     # LAYER 1: GAZETTEER
     # ─────────────────────────────────────────────────────────
 
+    def _build_hit_from_book_match(
+        self,
+        book: str,
+        book_raw: str,
+        match_start: int,
+        match_end: int,
+        normalized_text: str,
+        original_text: str,
+        base_confidence: float,
+        method: "DetectionMethod",
+        extra_evidence: Optional[dict] = None,
+    ) -> Optional[ScriptureHit]:
+        """
+        Given a book name has been identified spanning [match_start, match_end)
+        in normalized_text, extract chapter/verse from the text that follows and
+        build a ScriptureHit. Shared by the exact-match gazetteer (Layer 1) and
+        the semantic/typo-tolerant book matcher (Layer 1b) so the chapter/verse
+        parsing and confidence scoring stay identical between the two.
+        """
+        after_end = min(len(normalized_text), match_end + 100)
+        after_text = normalized_text[match_end:after_end]
+
+        numbers = self._extract_digit_numbers(after_text)
+        has_chapter_word = bool(self._chapter_re.search(after_text[:40]))
+        has_verse_word = bool(self._verse_re.search(after_text[:80]))
+
+        chapter, verse, verse_end = None, None, None
+        confidence = base_confidence
+
+        if len(numbers) >= 2:
+            chapter = numbers[0]
+            verse = numbers[1]
+            confidence += 0.45
+
+            range_match = re.search(r"(\d+)\s*[-]\s*(\d+)", after_text)
+            if range_match:
+                verse_end = int(range_match.group(2))
+                confidence += 0.05
+        elif len(numbers) == 1:
+            chapter = numbers[0]
+            verse = 1
+            confidence += 0.15
+        else:
+            return None
+
+        # No real Bible reference is ever chapter or verse 0 — a defensive
+        # backstop against spurious zeros (e.g. common words that Twi number
+        # normalization can misread as "0", such as bare conjunctions with no
+        # actual digits attached) producing a nonsense hit like "Rut 0:0".
+        if chapter == 0 or verse == 0:
+            return None
+
+        if has_chapter_word: confidence += 0.05
+        if has_verse_word:   confidence += 0.05
+
+        ref_end = min(len(original_text), match_end + 80)
+        return ScriptureHit(
+            book=book,
+            chapter=chapter,
+            verse=verse,
+            verse_end=verse_end,
+            original_phrase=original_text[match_start:ref_end].strip(),
+            parsed_phrase=normalized_text[match_start:match_end + 80].strip(),
+            char_start=match_start,
+            char_end=ref_end,
+            confidence=round(min(confidence, 0.98), 4),
+            method=method,
+            evidence={
+                "book_raw": book_raw,
+                "numbers": numbers,
+                "has_chapter_word": has_chapter_word,
+                "has_verse_word": has_verse_word,
+                **(extra_evidence or {}),
+            },
+        )
+
     def _layer1_gazetteer(self, normalized_text: str, original_text: str) -> List[ScriptureHit]:
         hits = []
 
@@ -2804,59 +2928,83 @@ class ScriptureScanner:
             book_raw = match.group(1)
             book = _variant_to_canonical(book_raw)
 
-            after_start = match.end()
-            after_end = min(len(normalized_text), after_start + 100)
-            after_text = normalized_text[after_start:after_end]
-
-            numbers = self._extract_digit_numbers(after_text)
-            has_chapter_word = bool(self._chapter_re.search(after_text[:40]))
-            has_verse_word = bool(self._verse_re.search(after_text[:80]))
-
-            chapter, verse, verse_end = None, None, None
-            confidence = 0.45
-
-            if len(numbers) >= 2:
-                chapter = numbers[0]
-                verse = numbers[1]
-                confidence += 0.45
-                
-                range_match = re.search(r"(\d+)\s*[-]\s*(\d+)", after_text)
-                if range_match:
-                    verse_end = int(range_match.group(2))
-                    confidence += 0.05
-            elif len(numbers) == 1:
-                chapter = numbers[0]
-                verse = 1
-                confidence += 0.15
-            else:
-                continue
-
-            if has_chapter_word: confidence += 0.05
-            if has_verse_word:   confidence += 0.05
-
-            ref_end = min(len(original_text), match.end() + 80)
-            hits.append(
-                ScriptureHit(
-                    book=book,
-                    chapter=chapter,
-                    verse=verse,
-                    verse_end=verse_end,
-                    original_phrase=original_text[match.start():ref_end].strip(),
-                    parsed_phrase=normalized_text[match.start():match.end() + 80].strip(),
-                    char_start=match.start(),
-                    char_end=ref_end,
-                    confidence=round(min(confidence, 0.98), 4),
-                    method=DetectionMethod.GAZETTEER,
-                    evidence={
-                        "book_raw": book_raw,
-                        "numbers": numbers,
-                        "has_chapter_word": has_chapter_word,
-                        "has_verse_word": has_verse_word,
-                    }
-                )
+            hit = self._build_hit_from_book_match(
+                book, book_raw, match.start(), match.end(),
+                normalized_text, original_text,
+                base_confidence=0.45,
+                method=DetectionMethod.GAZETTEER,
             )
+            if hit:
+                hits.append(hit)
         return hits
-        
+
+    # ─────────────────────────────────────────────────────────
+    # LAYER 1b: SEMANTIC GAZETTEER (typo/variant-tolerant book matching)
+    # ─────────────────────────────────────────────────────────
+
+    def _layer1b_semantic_gazetteer(self, normalized_text: str, original_text: str) -> List[ScriptureHit]:
+        """
+        Fallback for when Layer 1's exact-string regex doesn't match — e.g. a
+        misspelled/typo'd book name or variant not in BOOK_VARIANTS verbatim
+        (like 'nwoma' instead of 'nnwoma'). Embeds a handful of short windows
+        from the start of the text and compares them directly against every
+        known book name/variant via cosine similarity — no FAISS index, since
+        the candidate set (~250-300 short strings) is small enough that brute
+        force is effectively free, and unlike a fixed index it isn't limited
+        to phrasings someone thought to pre-enumerate.
+        """
+        hits = []
+        words = normalized_text.split()
+        if not words:
+            return hits
+
+        # Book names/variants appear at the start of a reference utterance in
+        # practice — only scan the first 10 words to keep this cheap.
+        lead_words = words[:10]
+
+        candidate_windows = []  # (window_text, start_word_idx, end_word_idx)
+        for size in range(2, 7):
+            if size > len(lead_words):
+                break
+            for start in range(0, len(lead_words) - size + 1):
+                span_words = lead_words[start:start + size]
+                candidate_windows.append((" ".join(span_words), start, start + size))
+
+        if not candidate_windows:
+            return hits
+
+        window_texts = [w for w, _, _ in candidate_windows]
+        self._encode_batch(window_texts)
+        query_matrix = np.vstack([self._encode_query(w) for w in window_texts])
+
+        sim_matrix = query_matrix @ self._book_variant_matrix.T
+        best_window_idx, best_variant_idx = np.unravel_index(np.argmax(sim_matrix), sim_matrix.shape)
+        best_score = float(sim_matrix[best_window_idx, best_variant_idx])
+
+        if best_score < self.book_semantic_threshold:
+            return hits
+
+        window_text, start_idx, _end_idx = candidate_windows[best_window_idx]
+        book_raw = self._book_variant_texts[best_variant_idx]
+        book = self._book_variant_canonical[best_variant_idx]
+
+        # Map the matched window's word-range back to a character offset in
+        # normalized_text so downstream chapter/verse extraction looks *after*
+        # the matched book span, same as Layer 1 does with its regex match end.
+        char_start = len(" ".join(words[:start_idx])) + (1 if start_idx > 0 else 0)
+        char_end = char_start + len(window_text)
+
+        hit = self._build_hit_from_book_match(
+            book, book_raw, char_start, char_end,
+            normalized_text, original_text,
+            base_confidence=0.40,
+            method=DetectionMethod.GAZETTEER,
+            extra_evidence={"layer": "semantic_gazetteer", "semantic_score": round(best_score, 4)},
+        )
+        if hit:
+            hits.append(hit)
+        return hits
+
     # ─────────────────────────────────────────────────────────
     # LAYER 2: REFERENCE VECTOR (OPTIMIZED BATCHING)
     # ─────────────────────────────────────────────────────────
@@ -3454,7 +3602,7 @@ class StreamingScriptureDetector:
         buffer_words: int = 60,
         emit_threshold: float = 0.50,
         tail_words_after_emit: int = 2,
-        reranker=None,
+        llm_detector=None,
         llm_direct_threshold: float = 0.80,
         max_chunks_before_reset: int = 3,
     ):
@@ -3462,7 +3610,7 @@ class StreamingScriptureDetector:
         self.buffer_words = buffer_words
         self.emit_threshold = emit_threshold
         self.tail_words_after_emit = tail_words_after_emit
-        self.reranker = reranker
+        self.llm_detector = llm_detector
         self._llm_direct_threshold = llm_direct_threshold
         self.max_chunks_before_reset = max_chunks_before_reset
 
@@ -3472,20 +3620,48 @@ class StreamingScriptureDetector:
         self.session_hits: Dict[str, List] = defaultdict(list)
         self.session_chunk_counts: Dict[str, int] = defaultdict(int)
 
-    def update(self, session_id: str, new_text: str, ts: Optional[float] = None) -> List[StableScriptureHit]:
-        if ts is None:
-            ts = time.time()
-
-        # Update word buffer
+    def ingest(self, session_id: str, new_text: str) -> None:
+        """
+        Append new words to the session's rolling buffer. Cheap — no model or
+        FAISS calls — safe to call on every incoming chunk even while a
+        detect() call for this session is still running in the background.
+        """
         words = new_text.split()
         for w in words:
             self.session_buffers[session_id].append(w)
+
+    def detect(self, session_id: str, ts: Optional[float] = None) -> List[StableScriptureHit]:
+        """
+        Scan the session's current buffer state and return at most one
+        winning hit. This is the expensive step (embeddings + FAISS +
+        optional LLM rerank) — callers driving a live stream should coalesce
+        calls to this rather than firing one per ingest(); see
+        KafkaScriptureConsumer's per-session coalescing in kafka/consumer.py.
+        """
+        if ts is None:
+            ts = time.time()
 
         current_text = " ".join(self.session_buffers[session_id])
         results = self.scanner.scan(current_text)
 
         # 1. Sort results by confidence (highest first)
         results.sort(key=lambda x: x.confidence, reverse=True)
+
+        # Debug visibility: log every candidate hit, regardless of emit_threshold.
+        # This is purely observational — it does not affect what gets emitted to
+        # the UI below, which still only ever considers above_threshold hits.
+        if results:
+            log.info("[detect] %d candidate(s) for session=%s:", len(results), session_id)
+            for h in results:
+                log.info(
+                    "  %6.1f%%  %s %s:%s%s  method=%s",
+                    h.confidence * 100,
+                    h.book, h.chapter, h.verse,
+                    f"-{h.verse_end}" if h.verse_end else "",
+                    h.evidence.get("methods_used", h.method),
+                )
+        else:
+            log.info("[detect] no candidates for session=%s", session_id)
 
         output_hits = []
         best_hit = None
@@ -3498,10 +3674,14 @@ class StreamingScriptureDetector:
         if above_threshold and above_threshold[0].confidence >= self._llm_direct_threshold:
             best_hit = above_threshold[0]
             emit_type = "top_score_only"
-        elif self.reranker is not None:
-            candidates = above_threshold[:3] if above_threshold else []
-            best_hit = self.reranker.rerank(current_text, candidates)
-            emit_type = "llm_reranked"
+        elif self.llm_detector is not None:
+            llm_hit = self.llm_detector.detect_text(current_text)
+            if llm_hit is not None:
+                best_hit = llm_hit
+                emit_type = "llm_detect"
+            elif above_threshold:
+                best_hit = above_threshold[0]
+                emit_type = "top_score_only"
         elif above_threshold:
             best_hit = above_threshold[0]
             emit_type = "top_score_only"
@@ -3547,6 +3727,11 @@ class StreamingScriptureDetector:
                 self._full_reset(session_id)
 
         return output_hits
+
+    def update(self, session_id: str, new_text: str, ts: Optional[float] = None) -> List[StableScriptureHit]:
+        """Convenience wrapper: ingest() + detect() in one uncoalesced call."""
+        self.ingest(session_id, new_text)
+        return self.detect(session_id, ts)
 
     def _extract_context(self, buffer_text: str, phrase: str, context_words: int = 6):
         """

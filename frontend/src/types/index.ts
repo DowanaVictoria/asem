@@ -9,6 +9,7 @@ export type DetectionMethod =
   | 'anchor'
   | 'fused'
   | 'manual_search'
+  | 'verse_nav'
 
 export interface ScriptureHit {
   id: string
@@ -24,7 +25,16 @@ export interface ScriptureHit {
   context_snippet?: string  // ~12 words surrounding the matched phrase
   phrase_start?: number     // char offset of match start within context_snippet
   phrase_end?: number       // char offset of match end within context_snippet
+  provenance_spans?: ProvenanceSpan[]  // exact source text of the match, per chunk
   source_chunk_id?: string  // which transcript chunk triggered this detection
+}
+
+export interface ProvenanceSpan {
+  chunk_id: string
+  char_start: number   // offset within that chunk's raw text
+  char_end: number
+  text: string
+  approximate?: boolean  // true = layer couldn't localize; whole-chunk fallback
 }
 
 // ─── Transcription ────────────────────────────────────────────────────────────

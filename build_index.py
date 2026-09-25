@@ -333,6 +333,40 @@ EMBEDDING_MODELS = {
         "dim": 768,
         "doc_prefix": "passage: ",
     },
+    # abena fine-tuned on Project_papers/twi_verse_pairs (ASR wording -> NRAT
+    # verse text). Local dir at project root, produced by that dataset's
+    # train_sbert.py then copied to abena-twi-finetuned/.
+    "abena-twi": {
+        "model_id": "abena-twi-finetuned",
+        "dim": 768,
+        "doc_prefix": None,
+    },
+    # same fine-tune, trained on Kaggle GPU (5 epochs + BM25 hard negatives)
+    "abena-twi-kaggle": {
+        "model_id": "abena-twi-finetuned-kaggle",
+        "dim": 768,
+        "doc_prefix": None,
+    },
+    # second Kaggle run of the identical recipe — run-to-run variance check
+    "abena-twi-kaggle2": {
+        "model_id": "abena-twi-finetuned-kaggle2",
+        "dim": 768,
+        "doc_prefix": None,
+    },
+    # another abena fine-tune, downloaded 2026-09-16 as abena-twi-finetuned2.zip
+    "abena-twi-finetuned2": {
+        "model_id": "abena-twi-finetuned2",
+        "dim": 768,
+        "doc_prefix": None,
+    },
+    # MiniLM fine-tuned on the same Twi verse-pairs dataset, trained on
+    # Kaggle GPU (kaggle_finetune_minilm.py). Model at
+    # <project_root>/minilm-twi-finetuned/.
+    "minilm-twi": {
+        "model_id": "minilm-twi-finetuned",
+        "dim": 384,
+        "doc_prefix": None,
+    },
 }
 
 BIBLE_DB_PATH = "data/twi_bible.db"

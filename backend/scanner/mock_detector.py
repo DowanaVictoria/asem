@@ -125,6 +125,18 @@ class MockStreamingDetector:
         self._emitted: dict[str, set[str]] = {}
         # session_id → list of full hit dicts emitted so far (for WS replay)
         self._session_hits: dict[str, list[dict]] = {}
+        # session_id → text chunks accumulated since the last detect() call
+        self._pending_text: dict[str, list[str]] = {}
+
+    def ingest(self, session_id: str, text: str, chunk_id: str = "") -> None:
+        """Buffer text for this session — matches StreamingScriptureDetector's interface.
+        `chunk_id` is accepted for parity but unused (mock has no provenance tracking)."""
+        self._pending_text.setdefault(session_id, []).append(text)
+
+    def detect(self, session_id: str) -> list[dict]:
+        """Flush buffered text and run keyword matching against it."""
+        pending = self._pending_text.pop(session_id, [])
+        return self.update(session_id, " ".join(pending))
 
     def update(self, session_id: str, text: str) -> list[dict]:
         if session_id not in self._emitted:
