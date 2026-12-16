@@ -1,4 +1,4 @@
-"""ASR worker — on-device Whisper / MMS with LocalAgreement-2 + Silero VAD."""
+"""ASR worker — on-device transcription / Silero VAD."""
 
 import asyncio
 import logging
